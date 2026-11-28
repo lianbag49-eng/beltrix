@@ -19,7 +19,7 @@ def load(ticker):
   return d,"Stooq vendor-adjusted; adjustment basis not independently verified"
  except Exception as e: errors.append(str(e))
  raise ValueError("; ".join(errors) or "no data")
-def portfolio(frames):
+def portfolio(frames, windows=None, choices=None):
  close=pd.DataFrame({t:d.Close for t,d in frames.items()}).sort_index()
  opens=pd.DataFrame({t:d.Open for t,d in frames.items()}).reindex(close.index)
  signals={}
@@ -32,11 +32,12 @@ def portfolio(frames):
   retest=(d.Low<=zone*1.02)&(c>=zone)&~breakout
   signals[t]=(r,dd,retest)
  out=[]
- for start,end in [('2016','2020'),('2021','2023'),('2024','2026'),('2016','2026')]:
+ for start,end in (windows or [('2016','2020'),('2021','2023'),('2024','2026'),('2016','2026')]):
   dates=close.loc[start:end].index
   if len(dates)<2: continue
   for threshold in [25,30,35,40]:
    for mitigation in [False,True]:
+    if choices is not None and (threshold,mitigation) not in choices: continue
     cash=100000.; holdings={}; equity=[]; trades=0
     masks={}
     for t,(r,dd,rt) in signals.items():
@@ -60,6 +61,18 @@ def portfolio(frames):
     row=dict(start=start,end=end,rsi=threshold,mitigation=mitigation,trades=trades,cagr=float((e.iloc[-1]/100000)**(1/years)-1),mdd=float((e/e.cummax()-1).min()),sharpe=float(dr.mean()/dr.std()*np.sqrt(252)) if dr.std()>0 else None)
     out.append(row); print("DVPS portfolio",json.dumps(row),flush=True)
  return out
+
+def walkforward(frames):
+ folds=[]
+ for year in range(2019,2027):
+  train=portfolio(frames,[(str(year-3),str(year-1))])
+  eligible=[r for r in train if r["trades"]>=3 and r["sharpe"] is not None]
+  if not eligible:
+   folds.append({"year":year,"status":"insufficient training trades"}); continue
+  best=max(eligible,key=lambda r:r["sharpe"])
+  test=portfolio(frames,[(str(year),str(year))],[(best["rsi"],best["mitigation"])])
+  if test: folds.append({"year":year,"train":best,"test":test[0]})
+ return {"folds":folds,"limitations":"Annual independent cash resets; not continuous portfolio. 2019 onward only; ten full OOS years unavailable with 2015 data start and three-year training. Retrospective universe."}
 
 def run():
  state["status"]="running"
@@ -87,6 +100,10 @@ def run():
  try:
   state["portfolio"]=portfolio(frames) if frames else []
  except Exception as e: state["errors"].append({"portfolio":str(e)})
+ try:
+  state["walkforward"]=walkforward(frames)
+  print("DVPS walkforward",json.dumps(state["walkforward"]),flush=True)
+ except Exception as e: state["errors"].append({"walkforward":str(e)})
  state["status"]="complete" if state["results"] else "failed"
  print("DVPS summary",state["status"],len(state["results"]),state.get("coverage",{}),flush=True)
 class Handler(BaseHTTPRequestHandler):
