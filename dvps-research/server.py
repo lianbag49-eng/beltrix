@@ -49,7 +49,7 @@ def portfolio(frames):
       p=opens.at[dt,t]
       if i-j>=252 and pd.notna(p) and p>0:
        cash+=qty*p*.999; del holdings[t]
-     nav=cash+sum(q*marks.at[dt,t] for t,(q,j) in holdings.items())
+     nav=cash+sum(q*(opens.at[dt,t] if pd.notna(opens.at[dt,t]) else marks.shift(1).at[dt,t]) for t,(q,j) in holdings.items())
      for t in sorted(frames):
       p=opens.at[dt,t]
       if t not in holdings and masks[t].at[dt] and pd.notna(p) and p>0:
