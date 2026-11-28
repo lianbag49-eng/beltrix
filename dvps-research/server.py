@@ -19,11 +19,56 @@ def load(ticker):
   return d,"Stooq vendor-adjusted; adjustment basis not independently verified"
  except Exception as e: errors.append(str(e))
  raise ValueError("; ".join(errors) or "no data")
+def portfolio(frames):
+ close=pd.DataFrame({t:d.Close for t,d in frames.items()}).sort_index()
+ opens=pd.DataFrame({t:d.Open for t,d in frames.items()}).reindex(close.index)
+ signals={}
+ for t,d in frames.items():
+  c=d.Close; delta=c.diff(); g=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); l=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
+  r=100-100/(1+g/l); dd=c/c.rolling(252).max()-1
+  resistance=d.High.shift(1).rolling(20).max()
+  breakout=(c>resistance)&(c.shift(1)<=resistance.shift(1))
+  zone=resistance.where(breakout).ffill(limit=20)
+  retest=(d.Low<=zone*1.02)&(c>=zone)&~breakout
+  signals[t]=(r,dd,retest)
+ out=[]
+ for start,end in [('2016','2020'),('2021','2023'),('2024','2026'),('2016','2026')]:
+  dates=close.loc[start:end].index
+  if len(dates)<2: continue
+  for threshold in [25,30,35,40]:
+   for mitigation in [False,True]:
+    cash=100000.; holdings={}; equity=[]; trades=0
+    masks={}
+    for t,(r,dd,rt) in signals.items():
+     m=(r<=threshold)&(dd<=-.3)
+     if mitigation: m=m.rolling(60,min_periods=1).max().astype(bool)&rt
+     masks[t]=(m&~m.shift(1,fill_value=False)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
+    marks=close.ffill()
+    for i,dt in enumerate(dates):
+     for t,(qty,j) in list(holdings.items()):
+      p=opens.at[dt,t]
+      if i-j>=252 and pd.notna(p) and p>0:
+       cash+=qty*p*.999; del holdings[t]
+     nav=cash+sum(q*marks.at[dt,t] for t,(q,j) in holdings.items())
+     for t in sorted(frames):
+      p=opens.at[dt,t]
+      if t not in holdings and masks[t].at[dt] and pd.notna(p) and p>0:
+       budget=min(cash,nav*.1)
+       if budget>1: holdings[t]=(budget/(p*1.001),i); cash-=budget; trades+=1
+     equity.append(cash+sum(q*marks.at[dt,t] for t,(q,j) in holdings.items()))
+    e=pd.Series(equity,index=dates); dr=e.pct_change().dropna(); years=(dates[-1]-dates[0]).days/365.25
+    row=dict(start=start,end=end,rsi=threshold,mitigation=mitigation,trades=trades,cagr=float((e.iloc[-1]/100000)**(1/years)-1),mdd=float((e/e.cummax()-1).min()),sharpe=float(dr.mean()/dr.std()*np.sqrt(252)) if dr.std()>0 else None)
+    out.append(row); print("DVPS portfolio",json.dumps(row),flush=True)
+ return out
+
 def run():
  state["status"]="running"
+ frames={}
  for ticker in ["PLTR","META","VST","GRAB","INTC","PYPL","AMD","NVDA","QQQ","SPY"]:
   try:
    d,source=load(ticker)
+   d.index=pd.DatetimeIndex(d.index).tz_localize(None).normalize()
+   if ticker not in ["SPY","QQQ"]: frames[ticker]=d
    state.setdefault("sources",{})[ticker]=source
    c=d.Close; delta=c.diff(); gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
    rsi=100-100/(1+gain/loss); dd=c/c.rolling(252,min_periods=252).max()-1
@@ -39,6 +84,9 @@ def run():
   except Exception as e:
    state["errors"].append({"ticker":ticker,"error":str(e)})
    print("DVPS error",ticker,str(e),flush=True)
+ try:
+  state["portfolio"]=portfolio(frames) if frames else []
+ except Exception as e: state["errors"].append({"portfolio":str(e)})
  state["status"]="complete" if state["results"] else "failed"
  print("DVPS summary",state["status"],len(state["results"]),state.get("coverage",{}),flush=True)
 class Handler(BaseHTTPRequestHandler):
