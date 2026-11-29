@@ -19,6 +19,37 @@ def load(ticker):
   return d,"Stooq vendor-adjusted; adjustment basis not independently verified"
  except Exception as e: errors.append(str(e))
  raise ValueError("; ".join(errors) or "no data")
+def fundamentals(t,d):
+ # Filing-date lag, annual original filings only; no later restatements.
+ ciks={"PLTR":1321655,"META":1326801,"VST":1692819,"INTC":50863,"PYPL":1633917,"AMD":2488,"NVDA":1045810}
+ if t not in ciks: raise ValueError("Unsupported foreign issuer")
+ agent=os.environ.get("SEC_USER_AGENT")
+ if not agent: raise ValueError("SEC_USER_AGENT contact required")
+ res=requests.get("https://data.sec.gov/api/xbrl/companyfacts/CIK%010d.json"%ciks[t],headers={"User-Agent":agent},timeout=30); res.raise_for_status()
+ facts=res.json()["facts"]["us-gaap"]
+ def annual(tags,unit):
+  rows=[]
+  for tag in tags:
+   for x in facts.get(tag,{}).get("units",{}).get(unit,[]):
+    if x.get("form")!="10-K" or not x.get("filed"): continue
+    if "start" in x and not 330<=(pd.Timestamp(x["end"])-pd.Timestamp(x["start"])).days<=400: continue
+    rows.append((x["end"],x["filed"],x["val"]))
+  if not rows: return pd.Series(np.nan,index=d.index)
+  z=pd.DataFrame(rows,columns=["end","filed","val"]).sort_values("filed").drop_duplicates("end",keep="first")
+  z=z.sort_values("filed").drop_duplicates("filed",keep="last")
+  s=pd.Series(z.val.values,index=pd.to_datetime(z.filed)+pd.Timedelta(days=1))
+  return s.reindex(d.index.union(s.index)).sort_index().ffill().reindex(d.index)
+ rev=annual(["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet"],"USD")
+ ni=annual(["NetIncomeLoss"],"USD")
+ ocf=annual(["NetCashProvidedByUsedInOperatingActivities"],"USD")
+ capex=annual(["PaymentsToAcquirePropertyPlantAndEquipment"],"USD")
+ assets=annual(["Assets"],"USD"); liabilities=annual(["Liabilities"],"USD")
+ # Accounting-only quality proxy: no split-inconsistent price/share ratios.
+ fcf=ocf-capex
+ valid=rev.notna()&ni.notna()&fcf.notna()&assets.notna()&liabilities.notna()&(assets>0)&(rev>0)
+ mask=valid&(ni>0)&(fcf>0)&(liabilities/assets<.8)
+ return mask,{"valid_days":int(valid.sum()),"pass_days":int(mask.sum()),"method":"Annual original 10-K, available day after filing; quality proxy only, not valuation"}
+
 def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None):
  close=pd.DataFrame({t:d.Close for t,d in frames.items()}).sort_index()
  opens=pd.DataFrame({t:d.Open for t,d in frames.items()}).reindex(close.index)
@@ -117,6 +148,15 @@ def run():
  except Exception as e: state["errors"].append({"portfolio":str(e)})
  try:
   state["walkforward"]=walkforward(frames)
+  quality={}; state["fundamental_coverage"]={}
+  for t,d in frames.items():
+   try:
+    quality[t],state["fundamental_coverage"][t]=fundamentals(t,d)
+   except Exception as e: state["fundamental_coverage"][t]={"error":str(e)}
+  if any(m.any() for m in quality.values()):
+   state["quality_oos"]=portfolio(frames,[("2016","2025")],schedule=state["walkforward"]["schedule"],valuation=quality)
+  print("DVPS fundamental coverage",json.dumps(state["fundamental_coverage"]),flush=True)
+  print("DVPS quality OOS",json.dumps(state.get("quality_oos",[])),flush=True)
   state["benchmarks"]={}
   for t,d in benchmarks.items():
    e=d.Close.loc["2016":"2025"].dropna(); dr=e.pct_change().dropna()
