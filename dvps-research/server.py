@@ -8,18 +8,18 @@ state={"status":"starting","results":[],"errors":[]}
 def load(ticker):
  errors=[]
  try:
-  d=yf.Ticker(ticker).history(start="2015-01-01",auto_adjust=True,timeout=20)
+  d=yf.Ticker(ticker).history(start="2011-01-01",auto_adjust=True,timeout=20)
   if len(d)>0: return d,"Yahoo adjusted"
  except Exception as e: errors.append(str(e))
  try:
-  response=requests.get("https://stooq.com/q/d/l/",params={"s":ticker.lower()+".us","i":"d","d1":"20150101"},timeout=25)
+  response=requests.get("https://stooq.com/q/d/l/",params={"s":ticker.lower()+".us","i":"d","d1":"20110101"},timeout=25)
   response.raise_for_status()
   d=pd.read_csv(io.StringIO(response.text),parse_dates=["Date"]).set_index("Date").sort_index()
   if len(d)<30 or not {"Open","High","Low","Close"}.issubset(d.columns): raise ValueError("invalid Stooq data")
   return d,"Stooq vendor-adjusted; adjustment basis not independently verified"
  except Exception as e: errors.append(str(e))
  raise ValueError("; ".join(errors) or "no data")
-def portfolio(frames, windows=None, choices=None):
+def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None):
  close=pd.DataFrame({t:d.Close for t,d in frames.items()}).sort_index()
  opens=pd.DataFrame({t:d.Open for t,d in frames.items()}).reindex(close.index)
  signals={}
@@ -38,12 +38,23 @@ def portfolio(frames, windows=None, choices=None):
   for threshold in [25,30,35,40]:
    for mitigation in [False,True]:
     if choices is not None and (threshold,mitigation) not in choices: continue
+    if schedule is not None and (threshold,mitigation)!=(40,True): continue
     cash=100000.; holdings={}; equity=[]; trades=0
     masks={}
     for t,(r,dd,rt) in signals.items():
      m=(r<=threshold)&(dd<=-.3)
      if mitigation: m=m.rolling(60,min_periods=1).max().astype(bool)&rt
      masks[t]=(m&~m.shift(1,fill_value=False)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
+    if schedule is not None:
+     for t,(r,dd,rt) in signals.items():
+      combined=pd.Series(False,index=close.index)
+      for year,(rr,mm) in schedule.items():
+       m=(r<=rr)&(dd<=-.3)
+       if mm: m=m.rolling(60,min_periods=1).max().astype(bool)&rt
+       if valuation is not None: m=m & valuation.get(t,pd.Series(False,index=m.index)).reindex(m.index,fill_value=False)
+       entry=(m&~m.shift(1,fill_value=False)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
+       combined |= entry & (close.index.year==year)
+      masks[t]=combined
     marks=close.ffill()
     for i,dt in enumerate(dates):
      for t,(qty,j) in list(holdings.items()):
@@ -64,7 +75,7 @@ def portfolio(frames, windows=None, choices=None):
 
 def walkforward(frames):
  folds=[]
- for year in range(2019,2027):
+ for year in range(2016,2027):
   train=portfolio(frames,[(str(year-3),str(year-1))])
   eligible=[r for r in train if r["trades"]>=3 and r["sharpe"] is not None]
   if not eligible:
@@ -72,16 +83,20 @@ def walkforward(frames):
   best=max(eligible,key=lambda r:r["sharpe"])
   test=portfolio(frames,[(str(year),str(year))],[(best["rsi"],best["mitigation"])])
   if test: folds.append({"year":year,"train":best,"test":test[0]})
- return {"folds":folds,"limitations":"Annual independent cash resets; not continuous portfolio. 2019 onward only; ten full OOS years unavailable with 2015 data start and three-year training. Retrospective universe."}
+ schedule={x["year"]:(x["train"]["rsi"],x["train"]["mitigation"]) for x in folds if "train" in x}
+ continuous=portfolio(frames,[("2016","2025")],schedule=schedule) if schedule else []
+ return {"continuous":continuous,"schedule":schedule,"folds":folds,"limitations":"Independent folds reset cash; continuous field carries holdings. Ten-year target 2016-2025; check coverage and missing folds. Retrospective universe."}
 
 def run():
  state["status"]="running"
  frames={}
+ benchmarks={}
  for ticker in ["PLTR","META","VST","GRAB","INTC","PYPL","AMD","NVDA","QQQ","SPY"]:
   try:
    d,source=load(ticker)
    d.index=pd.DatetimeIndex(d.index).tz_localize(None).normalize()
    if ticker not in ["SPY","QQQ"]: frames[ticker]=d
+   else: benchmarks[ticker]=d
    state.setdefault("sources",{})[ticker]=source
    c=d.Close; delta=c.diff(); gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
    rsi=100-100/(1+gain/loss); dd=c/c.rolling(252,min_periods=252).max()-1
@@ -102,6 +117,11 @@ def run():
  except Exception as e: state["errors"].append({"portfolio":str(e)})
  try:
   state["walkforward"]=walkforward(frames)
+  state["benchmarks"]={}
+  for t,d in benchmarks.items():
+   e=d.Close.loc["2016":"2025"].dropna(); dr=e.pct_change().dropna()
+   if len(e)>1: state["benchmarks"][t]={"cagr":float((e.iloc[-1]/e.iloc[0])**(365.25/(e.index[-1]-e.index[0]).days)-1),"mdd":float((e/e.cummax()-1).min()),"sharpe":float(dr.mean()/dr.std()*np.sqrt(252)) if dr.std()>0 else None}
+  print("DVPS benchmarks",json.dumps(state["benchmarks"]),flush=True)
   print("DVPS walkforward",json.dumps(state["walkforward"]),flush=True)
  except Exception as e: state["errors"].append({"walkforward":str(e)})
  state["status"]="complete" if state["results"] else "failed"
