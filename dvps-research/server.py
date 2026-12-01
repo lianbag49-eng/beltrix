@@ -76,6 +76,9 @@ def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None)
      m=(r<=threshold)&(dd<=-.3)
      if mitigation: m=m.rolling(60,min_periods=1).max().astype(bool)&rt
      masks[t]=(m&~m.shift(1,fill_value=False)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
+    if valuation is not None and schedule is None:
+     for t in masks:
+      masks[t] &= valuation.get(t,pd.Series(False,index=close.index)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
     if schedule is not None:
      for t,(r,dd,rt) in signals.items():
       combined=pd.Series(False,index=close.index)
@@ -99,23 +102,23 @@ def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None)
        budget=min(cash,nav*.1)
        if budget>1: holdings[t]=(budget/(p*1.001),i); cash-=budget; trades+=1
      equity.append(cash+sum(q*marks.at[dt,t] for t,(q,j) in holdings.items()))
-    e=pd.Series(equity,index=dates); dr=e.pct_change().dropna(); years=(dates[-1]-dates[0]).days/365.25
-    row=dict(start=start,end=end,rsi=threshold,mitigation=mitigation,trades=trades,cagr=float((e.iloc[-1]/100000)**(1/years)-1),mdd=float((e/e.cummax()-1).min()),sharpe=float(dr.mean()/dr.std()*np.sqrt(252)) if dr.std()>0 else None)
+    e=pd.Series(equity,index=dates); dr=e.pct_change(); dr.iloc[0]=e.iloc[0]/100000-1; years=(dates[-1]-dates[0]).days/365.25
+    row=dict(start=start,end=end,rsi=threshold,mitigation=mitigation,trades=trades,cagr=float((e.iloc[-1]/100000)**(1/years)-1),mdd=float((e/e.cummax().clip(lower=100000)-1).min()),sharpe=float(dr.mean()/dr.std()*np.sqrt(252)) if dr.std()>0 else None)
     out.append(row); print("DVPS portfolio",json.dumps(row),flush=True)
  return out
 
-def walkforward(frames):
+def walkforward(frames, valuation=None):
  folds=[]
  for year in range(2016,2027):
-  train=portfolio(frames,[(str(year-3),str(year-1))])
+  train=portfolio(frames,[(str(year-3),str(year-1))],valuation=valuation)
   eligible=[r for r in train if r["trades"]>=3 and r["sharpe"] is not None]
   if not eligible:
    folds.append({"year":year,"status":"insufficient training trades"}); continue
   best=max(eligible,key=lambda r:r["sharpe"])
-  test=portfolio(frames,[(str(year),str(year))],[(best["rsi"],best["mitigation"])])
+  test=portfolio(frames,[(str(year),str(year))],[(best["rsi"],best["mitigation"])],valuation=valuation)
   if test: folds.append({"year":year,"train":best,"test":test[0]})
  schedule={x["year"]:(x["train"]["rsi"],x["train"]["mitigation"]) for x in folds if "train" in x}
- continuous=portfolio(frames,[("2016","2025")],schedule=schedule) if schedule else []
+ continuous=portfolio(frames,[("2016","2025")],schedule=schedule,valuation=valuation) if schedule else []
  return {"continuous":continuous,"schedule":schedule,"folds":folds,"limitations":"Independent folds reset cash; continuous field carries holdings. Ten-year target 2016-2025; check coverage and missing folds. Retrospective universe."}
 
 def run():
@@ -154,7 +157,8 @@ def run():
     quality[t],state["fundamental_coverage"][t]=fundamentals(t,d)
    except Exception as e: state["fundamental_coverage"][t]={"error":str(e)}
   if any(m.any() for m in quality.values()):
-   state["quality_oos"]=portfolio(frames,[("2016","2025")],schedule=state["walkforward"]["schedule"],valuation=quality)
+   state["quality_walkforward"]=walkforward(frames,valuation=quality)
+   state["quality_oos"]=state["quality_walkforward"]["continuous"]
   print("DVPS fundamental coverage",json.dumps(state["fundamental_coverage"]),flush=True)
   print("DVPS quality OOS",json.dumps(state.get("quality_oos",[])),flush=True)
   state["benchmarks"]={}
