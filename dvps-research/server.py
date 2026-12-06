@@ -75,10 +75,9 @@ def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None)
     for t,(r,dd,rt) in signals.items():
      m=(r<=threshold)&(dd<=-.3)
      if mitigation: m=m.rolling(60,min_periods=1).max().astype(bool)&rt
+     if valuation is not None:
+      m=m & valuation.get(t,pd.Series(False,index=m.index)).reindex(m.index,fill_value=False)
      masks[t]=(m&~m.shift(1,fill_value=False)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
-    if valuation is not None and schedule is None:
-     for t in masks:
-      masks[t] &= valuation.get(t,pd.Series(False,index=close.index)).reindex(close.index,fill_value=False).shift(1,fill_value=False)
     if schedule is not None:
      for t,(r,dd,rt) in signals.items():
       combined=pd.Series(False,index=close.index)
