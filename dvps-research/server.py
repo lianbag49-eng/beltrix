@@ -50,13 +50,27 @@ def fundamentals(t,d):
  mask=valid&(ni>0)&(fcf>0)&(liabilities/assets<.8)
  return mask,{"valid_days":int(valid.sum()),"pass_days":int(mask.sum()),"method":"Annual original 10-K, available day after filing; quality proxy only, not valuation"}
 
+def wilder_rsi(c, n=14):
+ delta=c.diff()
+ gains=delta.clip(lower=0)
+ losses=-delta.clip(upper=0)
+ def smooth(x):
+  seed=x.rolling(n,min_periods=n).mean()
+  first=seed.first_valid_index()
+  if first is None: return seed
+  z=x.loc[first:].copy()
+  z.iloc[0]=seed.loc[first]
+  return z.ewm(alpha=1/n,adjust=False).mean().reindex(c.index)
+ g,l=smooth(gains),smooth(losses)
+ r=100-100/(1+g/l)
+ return r.mask((g==0)&(l==0),50).mask((g>0)&(l==0),100)
+
 def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None):
  close=pd.DataFrame({t:d.Close for t,d in frames.items()}).sort_index()
  opens=pd.DataFrame({t:d.Open for t,d in frames.items()}).reindex(close.index)
  signals={}
  for t,d in frames.items():
-  c=d.Close; delta=c.diff(); g=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); l=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-  r=100-100/(1+g/l); dd=c/c.rolling(252).max()-1
+  c=d.Close; r=wilder_rsi(c); dd=c/c.rolling(252).max()-1
   resistance=d.High.shift(1).rolling(20).max()
   breakout=(c>resistance)&(c.shift(1)<=resistance.shift(1))
   zone=resistance.where(breakout).ffill(limit=20)
@@ -131,8 +145,7 @@ def run():
    if ticker not in ["SPY","QQQ"]: frames[ticker]=d
    else: benchmarks[ticker]=d
    state.setdefault("sources",{})[ticker]=source
-   c=d.Close; delta=c.diff(); gain=delta.clip(lower=0).ewm(alpha=1/14,adjust=False,min_periods=14).mean(); loss=(-delta.clip(upper=0)).ewm(alpha=1/14,adjust=False,min_periods=14).mean()
-   rsi=100-100/(1+gain/loss); dd=c/c.rolling(252,min_periods=252).max()-1
+   c=d.Close; rsi=wilder_rsi(c); dd=c/c.rolling(252,min_periods=252).max()-1
    for drop in [.2,.3,.4,.5,.6]:
     for r in [25,30,35,40]:
      for h in [63,126,252,504,756,1260]:
