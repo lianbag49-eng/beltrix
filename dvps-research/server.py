@@ -71,10 +71,16 @@ def portfolio(frames, windows=None, choices=None, schedule=None, valuation=None)
  signals={}
  for t,d in frames.items():
   c=d.Close; r=wilder_rsi(c); dd=c/c.rolling(252).max()-1
-  resistance=d.High.shift(1).rolling(20).max()
-  breakout=(c>resistance)&(c.shift(1)<=resistance.shift(1))
-  zone=resistance.where(breakout).ffill(limit=20)
-  retest=(d.Low<=zone*1.02)&(c>=zone)&~breakout
+  # Confirmed swing-high supply zone: pivot known only two sessions later.
+  pivot=(d.High==d.High.rolling(5,center=True).max())
+  upper=d.High.where(pivot).shift(2).ffill(limit=60)
+  lower=pd.concat([d.Open,c],axis=1).max(axis=1).where(pivot).shift(2).ffill(limit=60)
+  breakout=(c>upper)&(c.shift(1)<=upper)&(upper==upper.shift(1))
+  zone=upper.where(breakout).ffill(limit=20)
+  floor=lower.where(breakout).ffill(limit=20)
+  # Invalidate on a close below the supply zone; require a subsequent retest.
+  invalid=(c<floor).groupby(breakout.cumsum()).cummax()
+  retest=(d.Low<=zone)&(d.High>=floor)&(c>=zone)&~breakout&~invalid
   signals[t]=(r,dd,retest)
  out=[]
  for start,end in (windows or [('2016','2020'),('2021','2023'),('2024','2026'),('2016','2026')]):
